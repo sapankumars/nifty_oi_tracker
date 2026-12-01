@@ -4,7 +4,7 @@
 |      NIFTY OPTIONS OI TRACKER  -  Excel + Telegram              |
 |  * Reads data from NIFTY_OPTION_CHAIN Excel file (auto-updated) |
 |  * 3-panel chart: Total OI | COI | PCR + MaxPain + Underlying   |
-|  * Sends chart to Telegram every 3 minutes                      |
+|  * Data har 3 min padhta hai, chart/alert 9-min points par      |
 +==================================================================+
 
 SETUP:
@@ -55,6 +55,9 @@ TELEGRAM = {
 POLL_INTERVAL = 180           # 3 minutes (same as Excel refresh)
 OUTPUT_FILE   = r"C:\Users\faird\Desktop\mbot\nifty_oi_tracker.jpg"
 SHEET_NAME    = "NIFTY DATA"
+
+# PATCH_9MIN: data 3 min par aata/save hota hai, lekin chart + bias + crossover 9-min points par chalte hain
+RESAMPLE_MIN  = 9             # 3 = har snapshot (purana) | 9 = 9-min points | 15 = 15-min
 
 # -- THEME - WHITE ----------------------------------------------------------
 DARK_BG  = '#ffffff'
@@ -159,6 +162,16 @@ def read_excel_snapshot(excel_path: str) -> dict | None:
                 else:
                     expiry = str(exp_date)
 
+        # [FIX] monthly sheet wb.close() se PEHLE padhni hai (pehle close ke baad padh rahe the)
+        monthly = None
+        try:
+            if "MONTHLY" in wb.sheetnames:
+                _r = list(wb["MONTHLY"].iter_rows(min_row=2, max_row=2, values_only=True))
+                if _r and _r[0][1] is not None and _r[0][2] is not None:
+                    monthly = {"expiry": str(_r[0][0]), "ce_oi": int(_r[0][1]), "pe_oi": int(_r[0][2])}
+        except Exception as _e:
+            log.info(f"[EXCEL] monthly sheet read error: {_e}")
+
         wb.close()
 
         if not ce_oi_by_strike:
@@ -178,16 +191,6 @@ def read_excel_snapshot(excel_path: str) -> dict | None:
         log.info(f"[EXCEL] OK Read {len(ce_oi_by_strike)} strikes | "
               f"CE={total_ce:,} | PE={total_pe:,} | PCR={pcr:.3f} | "
               f"Spot={underlying:,.2f} | Updated={last_updated}")
-
-        # MONTHLY sheet (optional - Power Query wali purani Excel me ye sheet nahi hoti to monthly text bas nahi aata)
-        monthly = None
-        try:
-            if "MONTHLY" in wb.sheetnames:
-                _r = list(wb["MONTHLY"].iter_rows(min_row=2, max_row=2, values_only=True))
-                if _r and _r[0][1] is not None and _r[0][2] is not None:
-                    monthly = {"expiry": str(_r[0][0]), "ce_oi": int(_r[0][1]), "pe_oi": int(_r[0][2])}
-        except Exception as _e:
-            log.info(f"[EXCEL] monthly sheet read error: {_e}")
 
         return {
             "monthly"         : monthly,
@@ -231,13 +234,40 @@ def compute_maxpain(ce_oi: dict, pe_oi: dict) -> int:
         pain[s] = loss
     return min(pain, key=pain.get)
 
+# -- 9-MIN RESAMPLE ---------------------------------------------------------
+def _snap_time(s):
+    return s.get("excel_updated") or s["timestamp"]
+
+def resample_hist(hist, step=None):
+    """PATCH_9MIN: har `step`-minute ke bucket (09:15 se gine hue) ka AAKHRI snapshot rakho.
+    Buckets fixed hain, isliye purane points repaint nahi hote; sirf aakhri (chal raha) point naye data se update hota hai."""
+    step = step or RESAMPLE_MIN
+    if step <= 3 or not hist:
+        return list(hist)
+    out = {}
+    for s in hist:
+        t    = _snap_time(s)
+        base = t.replace(hour=9, minute=15, second=0, microsecond=0)
+        mins = max((t - base).total_seconds(), 0) / 60.0
+        out[(t.date(), int(mins // step))] = s      # same bucket me baad wala snapshot purane ko replace karta hai
+    return list(out.values())
+
+def _bucket_done(s) -> bool:
+    """True agar snapshot apne 9-min bucket ke aakhri hisse me hai (bucket lagbhag poora). Alert tabhi jab bucket poora ho."""
+    if RESAMPLE_MIN <= 3:
+        return True
+    t    = _snap_time(s)
+    base = t.replace(hour=9, minute=15, second=0, microsecond=0)
+    off  = (max((t - base).total_seconds(), 0) / 60.0) % RESAMPLE_MIN
+    return off >= RESAMPLE_MIN - 4
+
 # -- TELEGRAM ---------------------------------------------------------------
 # ===== PATCH_BIAS_V13 : PCR + OI-flow + price + MaxPain BIAS engine =====
 LOT_SIZE = 65          # Nifty lot size (sirf Cr/L conversion ke liye)
 # -- OI ko Cr / L me dikhane ka formatter (sirf display) ----------------------
 def fmt_oi(v, dec=2, trim=False):
     """Sensibull jaisa: 14.42Cr / 23.04Cr / -72.22L / -1.24L  (v = NSE ke lots; andar lot size se multiply)."""
-    q = float(v) * LOT_SIZE      # aapka LOT_SIZE = 65 (line ~225)
+    q = float(v) * LOT_SIZE
     a = abs(q)
     if a >= 1e7:   num, unit = a / 1e7, "Cr"
     elif a >= 1e5: num, unit = a / 1e5, "L"
@@ -249,18 +279,58 @@ def fmt_oi(v, dec=2, trim=False):
     return ("-" if q < 0 and float(txt or 0) != 0 else "") + txt + unit
 
 BIAS_CFG = {
-    "look_min"    : 10.0,   # OI flow window (minute): 5 / 10 / 15 - bars bhi isi window ke bante hain   PATCH_BIAS_WINDOW
-    "max_gap_min" : 25.0,   # isse bada gap (script band tha) to flow skip
-    "w"           : {"flow": 0.25, "pcr_tr": 0.20, "pcr_rel": 0.10, "price": 0.15, "mp": 0.10, "xover": 0.20},   # PATCH_XOVER: PCR vs Underlying (z-score) crossover
+    "look_min"    : 9.0,    # OI flow window (minute) = chart ka 1 point. RESAMPLE_MIN ke barabar rakho   PATCH_BIAS_WINDOW
+    "max_gap_min" : 30.0,   # isse bada gap (script band tha) to flow skip
+    "w"           : {"flow": 0.25, "pcr_tr": 0.20, "pcr_rel": 0.10, "price": 0.15, "mp": 0.10, "xover": 0.20},
     "ema"         : 0.5,    # smoothing (chhota = zyada smooth)
     "on"          : 0.25,   # |score| isse upar => BULLISH / BEARISH
     "off"         : 0.10,   # |score| isse neeche => wapas NEUTRAL (hysteresis)
     "strong"      : 0.60,   # |score| isse upar => STRONG
-    "min_hist"    : 8,      # itne points ke baad hi z-score
+    "min_hist"    : 6,      # itne points ke baad hi z-score (9-min points => ~54 min)
     "flat_oi_pct" : 0.2,    # OI change avg OI ka itna % se kam => Flat
     "flat_px"     : 5.0,    # price move itne points se kam => sideways
-    "xo_eps"      : 0.08,   # PATCH_XOVER: PCR-UND farq (z-score/2) isse kam => "flat", jhootha crossover nahi
+    "xo_eps"      : 0.08,   # PCR-UND farq (z-score/2) isse kam => "flat", jhootha crossover nahi
 }
+
+# ===== PATCH_XO_V2 : fixed-scale crossover (chart + alert EK HI formula) =====
+XO_CFG = {
+    "pcr_unit"     : 0.10,   # PCR me itna badlav = 1 unit
+    "und_unit_pct" : 0.25,   # Nifty me itna % badlav = 1 unit
+    "smooth"       : 2,      # 2 point moving avg (9-min points par ~18 min)
+    "eps"          : 0.15,   # lines ke beech itna gap ho tabhi side maani jayegi
+    "confirm"      : 2,      # itne lagataar point nayi side par ho tabhi crossover (2 x 9 min)
+    "cooldown_min" : 30,     # do alerts ke beech kam se kam itna gap
+}
+_XO_LAST = {"t": None}
+
+def xo_lines(pcr, und):
+    """Aaj ke pehle point se fixed units me PCR aur Underlying. Return (zp, zu), dono 0 se shuru."""
+    pcr = np.asarray(pcr, float); und = np.asarray(und, float)
+    k = XO_CFG["smooth"]
+    def sm(a):
+        if len(a) < k or k <= 1:
+            return a
+        return np.convolve(np.pad(a, (k - 1, 0), mode='edge'), np.ones(k) / k, mode='valid')
+    p, u = sm(pcr), sm(und)
+    zp = (p - p[0]) / XO_CFG["pcr_unit"]
+    zu = (u - u[0]) / (und[0] * XO_CFG["und_unit_pct"] / 100.0)
+    return zp, zu
+
+def xo_events(zp, zu):
+    """Return (events[(idx, +1/-1)], cur_side). +1 = PCR upar (Bull), -1 = PCR neeche (Bear)."""
+    d = zp - zu
+    eps, need = XO_CFG["eps"], XO_CFG["confirm"]
+    cur, prev, run, ev = 0, 0, 0, []
+    for i, v in enumerate(d):
+        s = 1 if v > eps else (-1 if v < -eps else 0)
+        run = run + 1 if (s != 0 and s == prev) else (1 if s != 0 else 0)
+        prev = s
+        if s != 0 and run >= need and s != cur:
+            if cur != 0:
+                ev.append((i, s))      # asli crossover (pehli side set hona crossover nahi)
+            cur = s
+    return ev, cur
+
 _WARN = {"holiday_day": None, "stale": False}   # [FIX H1] ek-baar-wali Telegram warnings ka state
 LAST_BIAS = {}   # render_chart yahan latest bias rakhta hai, build_caption yahin se padhta hai
 
@@ -288,7 +358,7 @@ def _flow_tags(dce, dpe, dpx, oi_avg):
     return ce, pe
 
 def compute_bias(hist, mp=None):
-    """hist = sirf aaj ke snapshots. Return: ema(list), labels, bars[(i,dCE,dPE)], last{}"""
+    """hist = sirf aaj ke (9-min resampled) snapshots. Return: ema(list), labels, bars[(i,dCE,dPE)], last{}"""
     c = BIAS_CFG
     n = len(hist)
     out = {"ema": [], "raw": [], "labels": [], "bars": [], "last": {}}
@@ -300,7 +370,7 @@ def compute_bias(hist, mp=None):
     und = np.array([s["underlying"] for s in hist], float)
     pcr = pe / np.maximum(ce, 1.0)
 
-    def back(i):   # look_min ke sabse nazdeek snapshot (data 3-min ke gap par aata hai)
+    def back(i):   # look_min ke sabse nazdeek snapshot
         best = None
         for k in range(i - 1, -1, -1):
             d = t[i] - t[k]
@@ -312,6 +382,8 @@ def compute_bias(hist, mp=None):
             return None
         return best if t[i] - t[best] <= c["max_gap_min"] else None
 
+    zp_, zu_ = xo_lines(pcr, und)   # fixed-unit crossover lines (chart ke saath same)
+
     feats = {k: [None] * n for k in c["w"]}
     for i in range(n):
         j = back(i)
@@ -322,14 +394,7 @@ def compute_bias(hist, mp=None):
         feats["pcr_rel"][i] = pcr[i] - pcr[:i + 1].mean()
         if mp is not None and mp[i] == mp[i]:
             feats["mp"][i] = float(np.clip((mp[i] - und[i]) / 50.0, -1, 1))
-        # PATCH_XOVER: PCR aur Underlying ko aaj ke din ki apni mean/std se same scale par laao;
-        # PCR-line Underlying-line ke upar => bullish (+), neeche => bearish (-). (sirf ab tak ka data, future nahi)
-        if i + 1 >= c["min_hist"]:
-            sp, su = float(np.std(pcr[:i + 1])), float(np.std(und[:i + 1]))
-            if sp > 1e-12 and su > 1e-12:
-                zp = (pcr[i] - float(np.mean(pcr[:i + 1]))) / sp
-                zu = (und[i] - float(np.mean(und[:i + 1]))) / su
-                feats["xover"][i] = float(np.clip((zp - zu) / 2.0, -1, 1))
+        feats["xover"][i] = float(np.clip((zp_[i] - zu_[i]) / 2.0, -1, 1))
 
     raw = np.zeros(n)
     for i in range(n):
@@ -338,7 +403,7 @@ def compute_bias(hist, mp=None):
             v = feats[k][i]
             if v is None:
                 continue
-            if k in ("mp", "xover"):   # PATCH_XOVER
+            if k in ("mp", "xover"):
                 z = v
             else:
                 hh = [x for x in feats[k][:i + 1] if x is not None]
@@ -366,7 +431,7 @@ def compute_bias(hist, mp=None):
             st = "NEUTRAL"
         lab[i] = st if st == "NEUTRAL" else (("STRONG " if abs(e) > c["strong"] else "") + st)
 
-    bars, i = [], n - 1          # peeche se non-overlapping look_min-minute buckets (abhi 10 min)
+    bars, i = [], n - 1          # peeche se non-overlapping look_min-minute buckets
     while i > 0:
         j = back(i)
         if j is None:
@@ -378,23 +443,19 @@ def compute_bias(hist, mp=None):
 
     j = back(n - 1)
     if j is None:
-        j = max(0, n - 6)
+        j = max(0, n - 2)
     dce, dpe, dpx = int(ce[-1] - ce[j]), int(pe[-1] - pe[j]), float(und[-1] - und[j])
     ce_tag, pe_tag = _flow_tags(dce, dpe, dpx, (ce[-1] + pe[-1]) / 2.0)
-    xo_now = feats["xover"][-1]
-    xo_tag = "n/a"
-    if xo_now is not None:
-        eps = c["xo_eps"]
-        sides = [0 if v is None or abs(v) <= eps else (1 if v > 0 else -1) for v in feats["xover"]]
-        cur = sides[-1]
-        if cur == 0:
-            xo_tag = "PCR ~ UND (Flat)"
-        else:
-            xo_tag = "PCR > UND (Bull)" if cur > 0 else "PCR < UND (Bear)"
-            earlier = [x for x in sides[:-1] if x != 0]
-            # asli crossover: pichhla stable side ulta tha aur abhi (is snapshot par) naya side bana
-            if earlier and earlier[-1] != cur and (n < 2 or sides[-2] != cur):
-                xo_tag = "CROSSOVER! " + xo_tag
+
+    ev, cur = xo_events(zp_, zu_)
+    xo_tag = "n/a" if cur == 0 else ("PCR > UND (Bull)" if cur > 0 else "PCR < UND (Bear)")
+    if ev and ev[-1][0] == n - 1 and _bucket_done(hist[-1]):    # crossover isi point par confirm hua aur bucket poora hai
+        t_now = _snap_time(hist[-1])
+        ok_cd = _XO_LAST["t"] is None or (t_now - _XO_LAST["t"]).total_seconds() / 60 >= XO_CFG["cooldown_min"]
+        if ok_cd:
+            xo_tag = "CROSSOVER! " + xo_tag
+            _XO_LAST["t"] = t_now
+
     out.update(ema=list(ema), raw=list(raw), labels=lab, bars=bars)
     out["last"] = {"label": lab[-1], "score": float(ema[-1]), "dce": dce, "dpe": dpe,
                    "dpx": dpx, "ce_tag": ce_tag, "pe_tag": pe_tag, "xo_tag": xo_tag}
@@ -415,11 +476,11 @@ def _bias_text(pcr):
 
 def _fmt_tag(tag, side):
     """Caption me plain 'Unwinding (...)' ko saaf bhasha me: 'Short Unwinding, PUT BUY KARO' (CE side par CALL BUY KARO).
-    Short Covering bhi: 'Short Covering, CALL BUY KARO'. Baaki tags (Long Unwinding, Writing, Build-up...) jaise hain waise. Chart ke andar ka text nahi badlata."""
+    Short Covering bhi: 'Short Covering, CALL BUY KARO'. Baaki tags jaise hain waise. Chart ke andar ka text nahi badlata."""
     act = 'CALL' if side == 'CE' else 'PUT'
     if str(tag).startswith("Unwinding"):
         return f"Short Unwinding, {act} BUY KARO"
-    if str(tag).startswith("Short Covering"):      # short covering = buying; CE side par aata hai => CALL BUY KARO
+    if str(tag).startswith("Short Covering"):
         return f"Short Covering, {act} BUY KARO"
     return tag
 
@@ -427,7 +488,7 @@ def _bias_extra():
     b = LAST_BIAS
     if not b:
         return ""
-    # Flow line hata di. Build-up line: BULLISH => sirf CE side, BEARISH => sirf PE side (NEUTRAL => dono)
+    # Build-up line: BULLISH => sirf CE side, BEARISH => sirf PE side (NEUTRAL => dono)
     label = str(b.get("label", "")).upper()
     if "BULL" in label:
         build = f"CE: {_fmt_tag(b['ce_tag'], 'CE')}"
@@ -440,8 +501,7 @@ def _bias_extra():
 
 def build_caption(snap: dict, pcr: float, maxpain: int) -> str:
     diff = snap["total_pe_oi"] - snap["total_ce_oi"]
-    bias = _bias_text(pcr)   # PATCH_BIAS_V13   # PATCH_BIAS_V8
-    # PATCH_FIXSCALE_V10: caption - har item apni line mein, koi gap nahi (MP = MaxPain)
+    bias = _bias_text(pcr)
     return (
         f"DIFF: `{diff:,}`\n"
         f"Bias: {bias.strip()}\n"
@@ -457,15 +517,15 @@ def build_alert_caption(snap: dict, pcr: float, maxpain: int):
         return build_caption(snap, pcr, maxpain)
     return None
 
-def send_telegram_photo(image_path: str, caption: str) -> bool:
+def send_telegram_photo(image_path: str, caption) -> bool:
     url = f"https://api.telegram.org/bot{TELEGRAM['bot_token']}/sendPhoto"
     try:
+        data = {"chat_id": TELEGRAM["chat_id"]}
+        if caption:                               # caption None ho to sirf image
+            data["caption"]    = caption
+            data["parse_mode"] = "Markdown"
         with open(image_path, 'rb') as photo:
-            resp = requests.post(url, data={
-                "chat_id"    : TELEGRAM["chat_id"],
-                "caption"    : caption,
-                "parse_mode" : "Markdown",
-            }, files={"photo": photo}, timeout=30)
+            resp = requests.post(url, data=data, files={"photo": photo}, timeout=30)
         if resp.status_code == 200:
             log.info("[TG] OK Chart sent!")
             return True
@@ -489,7 +549,7 @@ def send_telegram_text(message: str) -> bool:
         log.info(f"[TG] X {e}")
         return False
 
-# -- CHART ------------------------------------------------------------------
+# -- CHART STYLE HELPERS ----------------------------------------------------
 def _style(ax, ax2=None):
     ax.set_facecolor(PANEL_BG)
     ax.tick_params(colors=TEXT_CLR, labelsize=6.5, length=3)
@@ -502,23 +562,6 @@ def _style(ax, ax2=None):
         ax2.set_facecolor(PANEL_BG)
         ax2.tick_params(colors=DIFF_CLR, labelsize=6.5, length=3)
         for sp in ax2.spines.values(): sp.set_color(GRID_CLR)
-
-def _infobox(ax, lines, x=0.68, y=0.88):
-    ax.text(x, y, '\n'.join(lines),
-            transform=ax.transAxes,
-            fontsize=12, fontfamily='monospace', color=TEXT_CLR,
-            va='top', ha='left', fontweight='bold',
-            linespacing=2.0, zorder=5)
-
-def _lleg(ax, handles):
-    ax.legend(handles=handles, loc='upper left',
-              framealpha=0.9, facecolor='#f5f5f5', edgecolor=GRID_CLR,
-              labelcolor=TEXT_CLR, fontsize=7.5, handlelength=1.8)
-
-def _rleg(ax, handles):
-    ax.legend(handles=handles, loc='upper right',
-              framealpha=0.9, facecolor='#f5f5f5', edgecolor=GRID_CLR,
-              labelcolor=DIFF_CLR, fontsize=7.5, handlelength=1.8)
 
 # -- HISTORY SAVE/LOAD (restart pe chart reset nahi hoga) ---------------------
 import pickle, math
@@ -571,7 +614,7 @@ def _endtext(ax, lines, y0=0.60, gap=0.13):
 
 # -- CHART (v3: mBOT style) ---------------------------------------------------
 # PATCH_ABC_V7 : (A) zero line DIFF axis pe  (B) MaxPain din bhar ka history  (C) pichhle din ka tail + vertical line
-PREV_DAY_TOTAL_POINTS = 80   # subah chart mein kul itne points (pichhla din + aaj); aaj ke points badhne par tail ghat'ta jata hai
+PREV_DAY_TOTAL_POINTS = 60   # subah chart mein kul itne (9-min) points: pichhla din + aaj; aaj ke points badhne par tail ghat'ta jata hai
 
 def _maxpain_fast(ce_oi: dict, pe_oi: dict):
     """compute_maxpain jaisa hi result, bas tez (numpy)."""
@@ -586,7 +629,7 @@ def _maxpain_fast(ce_oi: dict, pe_oi: dict):
     return int(S[int(np.argmin(loss))])
 
 def _prev_day_tail(history: list, want: int) -> list:
-    """Pichhle trading din ki saved history (oi_history_YYYYMMDD.pkl) ke aakhri `want` points.
+    """Pichhle trading din ki saved history ke aakhri `want` (9-min resampled) points.
     Sirf wahi jinka expiry aaj jaisa ho (alag expiry ka OI mix nahi karte)."""
     if want <= 0 or not history:
         return []
@@ -599,6 +642,7 @@ def _prev_day_tail(history: list, want: int) -> list:
                 continue
             ph = [s for s in ph if s.get("expiry") == exp and s.get("underlying")
                   and s.get("total_ce_oi") and s.get("total_pe_oi") and _is_fresh(s)]
+            ph = resample_hist(ph)          # PATCH_9MIN
             return ph[-want:]
     except Exception as e:
         log.info(f"[CHART] prev-day tail error: {e}")
@@ -614,31 +658,13 @@ def _is_fresh(s: dict) -> bool:
         pass
     return True   # PATCH_STALE_V9
 
-# PATCH_FIXSCALE_V10: panel 3 ka fixed scale (yahan badal sakte ho)
-PCR_FIXED_AXIS = (0.90, 1.30)   # PCR axis (neeche, upar)
-UND_FIXED_HALF = 200            # Underlying axis = din ke pehle point ke aas-paas +- itne points
-
-def _spike_free(vals, rel=0.15):
-    """PATCH_AXIS_V14: sirf AKELE bad points ko scale se hatao, genuine trend/move ko nahi
-    (purana +-20%-of-median filter trend wale din line ko chart se bahar kar deta tha).
-    Point tab spike hai jab apne aas-paas ke 5 points ke median se rel% se zyada door ho. Aakhri point hamesha rakha jata hai."""
-    v = np.array(vals, dtype=float)
-    if len(v) < 5:
-        return v
-    pad = np.pad(v, 2, mode='edge')
-    med = np.array([np.median(pad[i:i + 5]) for i in range(len(v))])
-    keep = np.abs(v - med) <= rel * np.maximum(np.abs(med), 1e-9)
-    keep[-1] = True
-    return v[keep]
-
-PANEL3_ZSCALE = True   # True = PCR aur Underlying same sigma scale (alert ke crossover jaisa) | False = purana alag-alag auto axis
-
-BIAS_BAR_SCALE = 1.0   # PATCH_BIAS_V15: background bars ki oonchai ka multiplier (chhote lagein to 1.5 / 2 karo)
+BIAS_BAR_SCALE = 1.0   # background bars ki oonchai ka multiplier (chhote lagein to 1.5 / 2 karo)
 
 def render_chart(history: list, expiry_label: str, outfile: str) -> tuple:
     history = [s for s in history if _is_fresh(s)]   # PATCH_STALE_V9: purana-date data chart se hatao
-    if len(history) < 2:
-        log.info("[CHART] Need >=2 snapshots - skipping.")
+    history = resample_hist(history)                 # PATCH_9MIN: aaj ka data 9-min points me
+    if len(history) < 1:
+        log.info("[CHART] No data - skipping.")
         return None, None
 
     # PATCH_ABC_V7 (C): subah pichhle din ka tail jodo (aaj ke points badhne par tail ghat'ta hai)
@@ -646,9 +672,13 @@ def render_chart(history: list, expiry_label: str, outfile: str) -> tuple:
     ntail  = len(_tail)
     history = _tail + history
 
+    if len(history) < 2:
+        log.info("[CHART] Need >=2 points - skipping.")
+        return None, None
+
     n      = len(history)
     x      = list(range(n))
-    labels = [((s.get("excel_updated") or s["timestamp"]).strftime("%H:%M")) for s in history]
+    labels = [_snap_time(s).strftime("%H:%M") for s in history]
 
     ce_oi = [s["total_ce_oi"] for s in history]
     pe_oi = [s["total_pe_oi"] for s in history]
@@ -664,10 +694,10 @@ def render_chart(history: list, expiry_label: str, outfile: str) -> tuple:
     diff_oi  = [p - c for c, p in zip(ce_oi,  pe_oi)]
     diff_coi = [p - c for c, p in zip(coi_ce, coi_pe)]
 
-    # PATCH_ABC_V7 (B): har snapshot ka apna MaxPain (din bhar badalta hua step line)
+    # PATCH_ABC_V7 (B): har point ka apna MaxPain (din bhar badalta hua step line)
     mp     = [_maxpain_fast(s["ce_oi_by_strike"], s["pe_oi_by_strike"]) for s in history]
     mp_val = mp[-1]
-    _bias = _safe_bias(history[ntail:], mp[ntail:])   # PATCH_BIAS_V13
+    _bias = _safe_bias(history[ntail:], mp[ntail:])   # PATCH_BIAS_V13 (sirf aaj ke points)
     LAST_BIAS.clear(); LAST_BIAS.update(_bias["last"])
 
     C_CE, C_PE, C_DF = '#1f4fd8', '#e0201b', '#111111'
@@ -677,11 +707,11 @@ def render_chart(history: list, expiry_label: str, outfile: str) -> tuple:
     x0 = -0.5
     x1 = x0 + (max(n - 1, 40) - x0) / 0.68   # PATCH_CHART_V31
     _XT[0] = min((n - 1 - x0) / (x1 - x0) + 0.03, 0.705)
-    step = 1   # har snapshot (3 min) pe label
+    step = 1   # har point pe label
     _lfs = min(9, max(5.5, 400 / n))   # zyada labels ho to font chhota
 
     with plt.style.context('ggplot'):
-        fig = plt.figure(figsize=(15.65, 9.48), dpi=125)   # PATCH_BIAS_V14: original 1956x1185, 3 panel
+        fig = plt.figure(figsize=(15.65, 9.48), dpi=125)   # original 1956x1185, 3 panel
         gs  = fig.add_gridspec(3, 1, hspace=0.16, top=0.935, bottom=0.085,
                                left=0.062, right=0.925)
         ax1 = fig.add_subplot(gs[0])
@@ -689,7 +719,7 @@ def render_chart(history: list, expiry_label: str, outfile: str) -> tuple:
         ax3 = fig.add_subplot(gs[2], sharex=ax1)
 
         sync = datetime.datetime.now().strftime('%d-%b-%Y  %H:%M:%S')
-        fig.suptitle(f"NIFTY EXPIRY  {expiry_label}      @ {sync}  (data {labels[-1]})   |   sync: 3min",
+        fig.suptitle(f"NIFTY EXPIRY  {expiry_label}      @ {sync}  (data {labels[-1]})   |   {RESAMPLE_MIN}min chart",
                      fontsize=15, fontweight='bold', fontfamily='monospace', y=0.985)
 
         # Panel 1 : Total OI
@@ -697,14 +727,14 @@ def render_chart(history: list, expiry_label: str, outfile: str) -> tuple:
         a, = ax1.plot(x, ce_oi, color=C_CE, lw=2.0, label='TOTAL CE')
         b, = ax1.plot(x, pe_oi, color=C_PE, lw=2.0, label='TOTAL PE')
         d, = r1.plot(x, diff_oi, color=C_DF, lw=1.5, ls='--', label='DIFF PE-CE')
-        r1.axhline(0, color='#6b7a8a', lw=1.0)   # PATCH_ABC_V7 (A): DIFF axis ki zero line
+        r1.axhline(0, color='#6b7a8a', lw=1.0)   # DIFF axis ki zero line
         ax1.yaxis.set_major_formatter(fmt_k); r1.yaxis.set_major_formatter(fmt_k)
         ax1.legend(handles=[a, b], loc='upper left', fontsize=10)
         r1.legend(handles=[d], loc='upper right', fontsize=10)
         _endtext(ax1, [(f"CE OI  {fmt_oi(ce_oi[-1])}", C_CE),
                        (f"PE OI  {fmt_oi(pe_oi[-1])}", C_PE),
                        (f"PE-CE  {fmt_oi(diff_oi[-1])}", C_DF)])
-        # MONTHLY expiry ka total CE OI / PE OI / DIFF - panel 1 ke right-top (blue mark wali jagah), chhote letters
+        # MONTHLY expiry ka total CE OI / PE OI / DIFF - panel 1 ke right-top, chhote letters
         _mo = history[-1].get("monthly")
         if _mo:
             _mce, _mpe = _mo["ce_oi"], _mo["pe_oi"]
@@ -719,9 +749,9 @@ def render_chart(history: list, expiry_label: str, outfile: str) -> tuple:
         r2 = ax2.twinx(); r2.grid(False)
         a, = ax2.plot(x, coi_ce, color=C_CE, lw=2.0, label='TOTAL COI CE')
         b, = ax2.plot(x, coi_pe, color=C_PE, lw=2.0, label='TOTAL COI PE')
-        _leg2 = [a, b]   # PATCH_BIAS_V15
+        _leg2 = [a, b]
         d, = r2.plot(x, diff_coi, color=C_DF, lw=1.5, ls='--', label='DIFF PE-CE')
-        r2.axhline(0, color='#6b7a8a', lw=1.0)   # PATCH_ABC_V7 (A): DIFF axis ki zero line
+        r2.axhline(0, color='#6b7a8a', lw=1.0)   # DIFF axis ki zero line
         ax2.yaxis.set_major_formatter(fmt_k); r2.yaxis.set_major_formatter(fmt_k)
         ax2.legend(handles=[a, b], loc='upper left', fontsize=10)
         r2.legend(handles=[d], loc='upper right', fontsize=10)
@@ -734,82 +764,42 @@ def render_chart(history: list, expiry_label: str, outfile: str) -> tuple:
         a, = ax3.plot(x, pcr, color=C_CE, lw=2.0, label='PCR')
         b, = r3.plot(x, mp,  color=C_PE, lw=2.0, label='MaxPain')
         d, = r3.plot(x, und, color=C_DF, lw=1.5, ls='--', label='Underlying')
-        # PCR aur Underlying apni apni range mein fit (Sensibull jaisa); PCR ka bad point scale kharab nahi karega
-        ax3.yaxis.set_major_locator(mticker.MaxNLocator(nbins=8))
-        _pk  = _spike_free(pcr)   # PATCH_AXIS_V14: sirf akela bad point scale se bahar
-        _plo, _phi = float(_pk.min()), float(_pk.max())
-        _ppad = max((_phi - _plo) * 0.15, 0.005)
-        ax3.set_ylim(_plo - _ppad, _phi + _ppad)
-        _rng = (_phi - _plo) or 0.01
-        _dec = 4 if _rng < 0.01 else (3 if _rng < 0.1 else 2)
-        ax3.yaxis.set_major_formatter(mticker.FormatStrFormatter('%.' + str(_dec) + 'f'))
-        # right axis: Underlying + wo MaxPain jo paas ho (door wala MaxPain scale kharab na kare)
-        _ulo, _uhi = min(und), max(und)
-        _ur  = max(_uhi - _ulo, 5.0)
-        _mv  = [m for m in mp if m == m and _ulo - 0.75 * _ur <= m <= _uhi + 0.75 * _ur]
-        _lo, _hi = min([_ulo] + _mv), max([_uhi] + _mv)
-        _upad = max((_hi - _lo) * 0.15, 5.0)
-        r3.set_ylim(_lo - _upad, _hi + _upad)
-        # PATCH_FIXSCALE_V10: FIXED scale - upar wala auto-fit override. Tail (pichhla din) scale ko nahi chhedta.
-        # PATCH_PCR_AUTO_V11: PCR axis AUTO-FIT (sirf aaj ke points, bad outlier ignore)
-        _pt = _spike_free(pcr)   # PATCH_AXIS_V14: trend wala din line ko chart se bahar nahi karega
-        if len(_pt):
-            _lo_p, _hi_p = float(_pt.min()), float(_pt.max())
-            _rng_p = max(_hi_p - _lo_p, 0.04)
-            _mid_p = (_hi_p + _lo_p) / 2.0
-            _pad_p = _rng_p * 0.12
-            ax3.set_ylim(_mid_p - _rng_p / 2 - _pad_p, _mid_p + _rng_p / 2 + _pad_p)
+
+        # FIXED-UNIT axis: PCR (0.10 = 1 unit) aur Nifty (0.25% = 1 unit) dono aaj ke pehle point se naape jaate hain,
+        # dono axes same unit-range par => lines wahin cross karti hain jahan alert ka crossover hai.
+        # Range me aaj ka data + pichhla tail + MaxPain, sab shamil - koi line bahar nahi jati.
+        _pt_, _ut_ = pcr[ntail:], und[ntail:]
+        try:
+            zp, zu = xo_lines(_pt_, _ut_)
+            p0, u0 = float(_pt_[0]), float(_ut_[0])
+            uu = u0 * XO_CFG["und_unit_pct"] / 100.0
+            _zall = [zp, zu, (np.array(pcr[:ntail], float) - p0) / XO_CFG["pcr_unit"],
+                     (np.array(und[:ntail], float) - u0) / uu,
+                     (np.array([m for m in mp if m == m], float) - u0) / uu]
+            _zr = np.concatenate([np.asarray(z, float) for z in _zall if len(z)])
+            zlo, zhi = min(float(_zr.min()), -1.5), max(float(_zr.max()), 1.5)
+            pad = (zhi - zlo) * 0.08
+            zlo, zhi = zlo - pad, zhi + pad
+            ax3.set_ylim(p0 + zlo * XO_CFG["pcr_unit"], p0 + zhi * XO_CFG["pcr_unit"])
+            r3.set_ylim(u0 + zlo * uu, u0 + zhi * uu)
+            # crossover markers (same events jo alert use karta hai)
+            ev, _ = xo_events(zp, zu)
+            for idx, side in ev:
+                ax3.plot(ntail + idx, pcr[ntail + idx], marker='^' if side > 0 else 'v',
+                         color='#1e8e3e' if side > 0 else '#e65100', ms=10, zorder=7)
+        except Exception as e:
+            log.info(f"[CHART] panel3 axis error: {e}")
         ax3.yaxis.set_major_locator(mticker.MaxNLocator(nbins=8))
         ax3.yaxis.set_major_formatter(mticker.FormatStrFormatter('%.2f'))
-        # PATCH_ALL_AUTO_V12: Underlying + MaxPain axis AUTO-FIT (sirf aaj ke points)
-        _vals = [v for v in (list(und) + list(mp)) if v == v]
-        if _vals:
-            _vlo, _vhi = float(min(_vals)), float(max(_vals))
-            _vr  = max(_vhi - _vlo, 40.0)
-            _vm  = (_vhi + _vlo) / 2.0
-            _vp  = _vr * 0.12
-            r3.set_ylim(_vm - _vr / 2 - _vp, _vm + _vr / 2 + _vp)
-        # [Z-AXIS] PCR aur Underlying dono axes SAME sigma scale par (+-K sigma, aaj ke data ki mean/std) -
-        # yehi z-score alert ke CROSSOVER me use hota hai, isliye lines chart par wahin cross karengi jahan alert aata hai.
-        # Auto min-max se har din/waqt relative position badal jaati thi.
-        try:
-            if not PANEL3_ZSCALE:
-                raise RuntimeError('PANEL3_ZSCALE=False - auto axis')
-            _sl = slice(None)   # hamesha jo chart me dikh raha hai (tail + aaj) usi se scale; sirf-aaj par zoom karne se kal ka hissa gayab ho jata tha
-            _pa = np.array(pcr[_sl], dtype=float)
-            _ua = np.array(und[_sl], dtype=float)
-            _sdp, _sdu = float(np.std(_pa)), float(np.std(_ua))
-            if _sdp > 1e-9 and _sdu > 1e-9:
-                _mup, _muu = float(np.mean(_pa)), float(np.mean(_ua))
-                _zp = (_spike_free(_pa) - _mup) / _sdp
-                _zu = (_ua - _muu) / _sdu
-                _zlo = min(float(_zp.min()), float(_zu.min()))
-                _zhi = max(float(_zp.max()), float(_zu.max()))
-                _sp0 = max(_zhi - _zlo, 0.04 / _sdp, 40.0 / _sdu)      # bahut chhoti range na bane
-                _mid = (_zhi + _zlo) / 2.0
-                _zlo, _zhi = _mid - _sp0 / 2.0, _mid + _sp0 / 2.0
-                # MaxPain sirf tab scale badhaye jab paas ho (door wala MaxPain lines ko dabaye nahi)
-                _zm = [(m - _muu) / _sdu for m in mp[_sl] if m == m]
-                _zm = [z for z in _zm if _zlo - 0.5 * _sp0 <= z <= _zhi + 0.5 * _sp0]
-                if _zm:
-                    _zlo, _zhi = min(_zlo, min(_zm)), max(_zhi, max(_zm))
-                _pd = (_zhi - _zlo) * 0.10
-                _zlo, _zhi = _zlo - _pd, _zhi + _pd
-                ax3.set_ylim(_mup + _zlo * _sdp, _mup + _zhi * _sdp)
-                r3.set_ylim(_muu + _zlo * _sdu, _muu + _zhi * _sdu)
-        except Exception as e:
-            if PANEL3_ZSCALE:
-                log.info(f"[CHART] z-axis error (auto axis par wapas): {e}")
         r3.yaxis.set_major_locator(mticker.MaxNLocator(nbins=8))
-        r3.yaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f'{int(v):,}'))   # MaxPain/Underlying = index points, Cr/L nahi
+        r3.yaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f'{int(v):,}'))   # MaxPain/Underlying = index points
         ax3.legend(handles=[a], loc='upper left', fontsize=10)
         r3.legend(handles=[b, d], loc='upper right', fontsize=10)
         _endtext(ax3, [(f"PCR         {pcr[-1]:.2f}", C_CE),
                        (f"MAXPAIN     {mp_val:,}", C_PE),
                        (f"UNDERLYING  {und[-1]:,.2f}", C_DF)])
 
-        # PATCH_BIAS_V15: Sensibull jaisa - CE/PE OI change bars panel 2 (COI) ke BACKGROUND mein,
-        # baseline wahi zero line (DIFF axis ki) jo pehle se hai. Bias line bhi usi zero ke around.
+        # PATCH_BIAS_V15: CE/PE OI change bars panel 2 (COI) ke BACKGROUND mein, baseline = DIFF axis ki zero line.
         _e4 = list(_bias["ema"])
         if _e4 and _bias["last"]:
             _bl = _bias["last"]
@@ -819,16 +809,14 @@ def render_chart(history: list, expiry_label: str, outfile: str) -> tuple:
             _k2 = (_l2[1] - _l2[0]) / (_r2l[1] - _r2l[0])    # DIFF-axis units -> left-axis units
             _z0 = _l2[0] + (0 - _r2l[0]) * _k2               # DIFF axis ka zero, left axis ke coordinates mein
             _bars = _bias["bars"]
-            _mx = max([abs(b_[1]) for b_ in _bars] + [abs(b_[2]) for b_ in _bars] + [1]) if _bars else 1
             if _bars:
                 _bx = [ntail + b_[0] for b_ in _bars]
-                _sp = min([q[0] - p_[0] for p_, q in zip(_bars, _bars[1:])] or [5])
-                _bw = max(0.5, min(1.4, _sp * 0.45))
+                _sp = min([q[0] - p_[0] for p_, q in zip(_bars, _bars[1:])] or [1])
+                _bw = max(0.3, min(0.4, _sp * 0.4))
                 ax2.bar([v - _bw / 2 for v in _bx], [b_[1] * BIAS_BAR_SCALE * _k2 for b_ in _bars], bottom=_z0,
-                        width=_bw, color='#1e8e3e', alpha=0.55, lw=0, zorder=1.5)   # CE flow bars ab GREEN (line/text blue hi hain)
+                        width=_bw, color='#1e8e3e', alpha=0.55, lw=0, zorder=1.5)   # CE flow bars GREEN
                 ax2.bar([v + _bw / 2 for v in _bx], [b_[2] * BIAS_BAR_SCALE * _k2 for b_ in _bars], bottom=_z0,
                         width=_bw, color=C_PE, alpha=0.42, lw=0, zorder=1.5)
-            # BIAS score wali purple dotted line panel 2 se hata di (bars aur BIAS text waise hi hain)
             ax2.legend(handles=_leg2, loc='upper left', fontsize=10)
             _bc = '#1e8e3e' if 'BULL' in _bl["label"] else ('#e65100' if 'BEAR' in _bl["label"] else '#555555')
             def _t(y, txt, clr, fs):
@@ -868,7 +856,7 @@ def is_market_open() -> bool:
 def main():
     print(f"\n[MAIN] NIFTY OI Tracker - Excel Mode")
     log.info(f"[MAIN] Excel file : {EXCEL_FILE}")
-    log.info(f"[MAIN] Poll every : {POLL_INTERVAL}s\n")
+    log.info(f"[MAIN] Poll every : {POLL_INTERVAL}s | chart/alert points: {RESAMPLE_MIN} min\n")
 
     history              = []
     current_session_date = None
@@ -877,7 +865,7 @@ def main():
     send_telegram_text(
         " *NIFTY OI Tracker STARTED*\n"
         "Mode: `Excel sync`\n"
-        f"Refresh: every `{POLL_INTERVAL // 60} min`"
+        f"Refresh: every `{POLL_INTERVAL // 60} min` | Chart: `{RESAMPLE_MIN} min`"
     )
 
     while True:
@@ -899,6 +887,7 @@ def main():
             current_session_date = today
             history = load_history(today)
             _WARN["holiday_day"] = None; _WARN["stale"] = False   # naya din - warnings reset
+            _XO_LAST["t"] = None                                   # naya din - crossover cooldown reset
             last_excel_time = history[-1].get("excel_updated") if history else None
             log.info(f"[MAIN] Session: {today} | History loaded: {len(history)} snapshots")
 
@@ -939,7 +928,7 @@ def main():
         last_excel_time = excel_t
 
         history.append(snap)
-        save_history(today, history)
+        save_history(today, history)       # poora 3-min data save hota hai; 9-min resample sirf chart/alert ke liye
         expiry_label = snap.get("expiry", "N/A")
 
         # [FIX H3] ek kharab chart/caption poore tracker ko crash na kare; 3 baar lagataar fail ho to Telegram alert
@@ -1035,4 +1024,4 @@ if __name__ == "__main__":
                 "parse_mode": "Markdown"
             }, timeout=10)
         except:
-            pass
+            pass
