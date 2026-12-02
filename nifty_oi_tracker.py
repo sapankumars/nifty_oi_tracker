@@ -341,6 +341,35 @@ def _snap_min(s):
     t = s.get("excel_updated") or s["timestamp"]
     return t.timestamp() / 60.0
 
+# ===== PATCH_VOTES : saaf VERDICT - 4 alag signal ke vote (Bull/Bear), average nahi =====
+_BULL_TAGS = ("Short Covering (Bull)", "Writing (Bull)", "Unwinding (Bull)", "Writing (Support)")
+_BEAR_TAGS = ("Long Unwinding (Bear)", "Writing (Bear)", "Buying (Bear)", "Unwinding (Bear)")
+VOTE_CFG = {"pcr_eps": 0.002}    # PCR itne se kam badla to PCR-trend ka vote nahi
+
+def _tag_sign(tag):
+    return 1 if tag in _BULL_TAGS else (-1 if tag in _BEAR_TAGS else 0)
+
+def _sgn(v, eps=0.0):
+    return 1 if v > eps else (-1 if v < -eps else 0)
+
+def make_verdict(ce_tag, pe_tag, dpcr, dpx, xo_tag):
+    """4 vote: OI-flow (CE+PE tag), PCR trend, Price trend, PCR/UND crossover side. Return (label, votes{}, bull, bear)."""
+    flow = _sgn(_tag_sign(ce_tag) + _tag_sign(pe_tag))
+    pcrv = _sgn(dpcr, VOTE_CFG["pcr_eps"])
+    prc  = _sgn(dpx, BIAS_CFG["flat_px"])
+    xo   = 1 if "Bull" in str(xo_tag) else (-1 if "Bear" in str(xo_tag) else 0)
+    votes = {"Flow": flow, "PCR": pcrv, "Price": prc, "X-over": xo}
+    bull = sum(1 for v in votes.values() if v > 0)
+    bear = sum(1 for v in votes.values() if v < 0)
+    net  = bull - bear
+    if net >= 2:
+        label = ("STRONG " if bear == 0 and bull >= 4 else "") + "BULLISH"
+    elif net <= -2:
+        label = ("STRONG " if bull == 0 and bear >= 4 else "") + "BEARISH"
+    else:
+        label = "MIXED"
+    return label, votes, bull, bear
+
 def _flow_tags(dce, dpe, dpx, oi_avg):
     """OI change + price direction se buildup tag (premium ka data nahi, isliye ye andaza hai)."""
     c   = BIAS_CFG
@@ -459,9 +488,12 @@ def compute_bias(hist, mp=None):
             xo_tag = "CROSSOVER! " + xo_tag
             _XO_LAST["t"] = t_now
 
+    dpcr = float(pcr[-1] - pcr[j])
+    v_label, v_votes, v_bull, v_bear = make_verdict(ce_tag, pe_tag, dpcr, dpx, xo_tag)
     out.update(ema=list(ema), raw=list(raw), labels=lab, bars=bars)
-    out["last"] = {"label": lab[-1], "score": float(ema[-1]), "dce": dce, "dpe": dpe,
-                   "dpx": dpx, "ce_tag": ce_tag, "pe_tag": pe_tag, "xo_tag": xo_tag}
+    out["last"] = {"label": v_label, "score": (v_bull - v_bear) / 4.0, "dce": dce, "dpe": dpe,
+                   "dpx": dpx, "ce_tag": ce_tag, "pe_tag": pe_tag, "xo_tag": xo_tag,
+                   "votes": v_votes, "bull": v_bull, "bear": v_bear}
     return out
 
 def _safe_bias(hist, mp):
@@ -474,7 +506,7 @@ def _safe_bias(hist, mp):
 def _bias_text(pcr):
     b = LAST_BIAS
     if b.get("label"):
-        return f' {b["label"]} ({b["score"]:+.2f})'
+        return f' {b["label"]} ({b.get("bull", 0)} Bull / {b.get("bear", 0)} Bear)'
     return " BULLISH" if pcr > 1.0 else " BEARISH"      # fallback (history kam ho)
 
 def _fmt_tag(tag, side):
@@ -499,7 +531,10 @@ def _bias_extra():
         build = f"PE: {_fmt_tag(b['pe_tag'], 'PE')}"
     else:
         build = f"CE: {_fmt_tag(b['ce_tag'], 'CE')} | PE: {_fmt_tag(b['pe_tag'], 'PE')}"
-    return (f"{build}\n"
+    _nm = {1: "Bull", -1: "Bear", 0: "-"}
+    _vt = " | ".join(f"{k}: {_nm[v]}" for k, v in b.get("votes", {}).items())
+    return (f"Votes: {_vt}\n"
+            f"{build}\n"
             f"X-over: {b.get('xo_tag', 'n/a')}\n")
 
 def build_caption(snap: dict, pcr: float, maxpain: int) -> str:
@@ -826,7 +861,7 @@ def render_chart(history: list, expiry_label: str, outfile: str) -> tuple:
             def _t(y, txt, clr, fs):
                 ax2.text(_XT[0], y, txt, transform=ax2.transAxes, fontsize=fs, fontfamily='monospace',
                          fontweight='bold', color=clr, va='center', ha='left', zorder=6)
-            _t(0.935, f"BIAS  {_bl['label']}  {_bl['score']:+.2f}", _bc, 12)
+            _t(0.935, f"BIAS  {_bl['label']}  ({_bl['bull']}B/{_bl['bear']}S)", _bc, 12)
             _t(0.845, f"CE {_wm}m {('+' if _bl['dce'] > 0 else '') + fmt_oi(_bl['dce'])}  {_bl['ce_tag']}", C_CE, 8.5)
             _t(0.765, f"PE {_wm}m {('+' if _bl['dpe'] > 0 else '') + fmt_oi(_bl['dpe'])}  {_bl['pe_tag']}", C_PE, 8.5)
             _t(0.685, f"X-over  {_bl.get('xo_tag', 'n/a')}", '#444444', 8.5)
