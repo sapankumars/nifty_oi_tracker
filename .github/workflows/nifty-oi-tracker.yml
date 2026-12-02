@@ -1,62 +1,103 @@
-name: NIFTY OI Tracker
+name: nifty-oi-tracker
 
-# GitHub ka apna schedule (cron) HATA DIYA gaya hai.
-# Ab workflow SIRF cron-job.org ke workflow_dispatch API call se chalega.
+# GitHub ka apna schedule (cron) HATA DIYA. Ab SIRF cron-job.org (workflow_dispatch API) se chalta hai.
 on:
   workflow_dispatch:
     inputs:
-      until:
-        description: "IST HH:MM tak chalao (jaise 12:30 ya 15:42)"
-        required: false
-        default: "15:42"
+      mode:
+        description: "test = sirf NSE access check | run = asli tracker"
+        default: "run"
+      session:
+        description: "1 = open se 12:30 | 2 = 12:32 se close | auto = abhi ke IST time se khud tay"
+        default: "auto"
 
-# Ek time par ek hi run: cron-job.org dobara trigger kare to do run parallel nahi chalenge
+# Ek hi session ke do run parallel nahi (cron-job.org primary + backup dono trigger karein to doosra wait karega,
+# aur pehle ke baad "deadline already passed" dikha kar turant band ho jayega)
 concurrency:
-  group: nifty-oi-tracker
+  group: nifty-${{ github.event.inputs.session || 'auto' }}
   cancel-in-progress: false
 
-permissions:
-  contents: read
+env:
+  TZ: Asia/Kolkata
 
 jobs:
-  track:
+  run:
     runs-on: ubuntu-latest
-    timeout-minutes: 230          # ~3h50m (session ~3h25m ka hota hai)
-    env:
-      TZ: Asia/Kolkata            # script market hours IST me dekhta hai
-      UNTIL: ${{ github.event.inputs.until }}
-      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-
+    timeout-minutes: 355
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Python setup
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
 
-      - name: Install packages
-        run: pip install openpyxl matplotlib pandas numpy requests
+      - name: Install
+        run: pip install requests pandas openpyxl matplotlib numpy
 
-      # Din ki history (oi_history_*.pkl) session 1 se session 2 tak bachi rahe, taaki chart reset na ho.
-      # AGAR aapki purani yml me history save/restore ka tareeka alag tha, to wahi rakho aur ye step hata do.
-      - name: Restore history
+      - name: Today's date
+        run: echo "D=$(date +%Y%m%d)" >> "$GITHUB_ENV"
+
+      # session input 1/2 ho to wahi; "auto" ho to IST time se: 12:20 se pehle = session 1, baad me = session 2
+      - name: Decide session
+        run: |
+          s="${{ github.event.inputs.session }}"
+          if [ "$s" != "1" ] && [ "$s" != "2" ]; then
+            hm=$(date +%H%M)
+            if [ "$((10#$hm))" -lt 1220 ]; then s=1; else s=2; fi
+          fi
+          echo "SESSION=$s" >> "$GITHUB_ENV"
+          echo "session = $s"
+
+      # ---- TEST MODE: sirf dekhta hai ki GitHub se NSE khulta hai ya nahi ----
+      - name: NSE access test
+        if: github.event.inputs.mode == 'test'
+        run: python nse_to_excel.py --test
+
+      # ---- RUN MODE ----
+      # Session 1 jaldi start hota hai, market open (09:10 IST) tak wait karta hai
+      - name: Wait for market open (09:10 IST) - session 1
+        if: github.event.inputs.mode != 'test' && env.SESSION == '1'
+        run: |
+          target=$(date -d "09:10" +%s); now=$(date +%s)
+          if [ "$now" -lt "$target" ]; then sleep $((target-now)); fi
+
+      # Session 2 jaldi start hoke baithta hai, session 1 ka history-cache save hone ke baad (12:32) aage badhta hai
+      - name: Wait for session 1 handover (12:32 IST) - session 2
+        if: github.event.inputs.mode != 'test' && env.SESSION == '2'
+        run: |
+          target=$(date -d "12:32" +%s); now=$(date +%s)
+          if [ "$now" -lt "$target" ]; then sleep $((target-now)); fi
+
+      - name: Restore today's chart history
+        if: github.event.inputs.mode != 'test'
         uses: actions/cache/restore@v4
         with:
           path: oi_history_*.pkl
-          key: oi-history-${{ github.run_id }}
+          key: hist-${{ env.D }}-${{ github.run_id }}
           restore-keys: |
-            oi-history-
+            hist-${{ env.D }}-
+            hist-
 
       - name: Run tracker
-        run: python run_actions.py
+        if: github.event.inputs.mode != 'test'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ "$SESSION" = "1" ]; then
+            python run_actions.py --until 12:30
+          else
+            python run_actions.py --until 15:42
+          fi
 
-      - name: Save history
-        if: always()
+      # tracker_ran.flag sirf asli run (backup/late/holiday nahi) banata hai - sirf tab cache save
+      - name: Prune old chart history (last 6 din rakho)
+        if: github.event.inputs.mode != 'test' && always() && hashFiles('tracker_ran.flag') != ''
+        run: ls -1 oi_history_*.pkl 2>/dev/null | sort | head -n -6 | xargs -r rm -f || true
+
+      - name: Save today's chart history
+        if: github.event.inputs.mode != 'test' && always() && hashFiles('tracker_ran.flag') != ''
         uses: actions/cache/save@v4
         with:
           path: oi_history_*.pkl
-          key: oi-history-${{ github.run_id }}
+          key: hist-${{ env.D }}-${{ github.run_id }}
