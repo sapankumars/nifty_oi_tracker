@@ -893,6 +893,8 @@ def main():
             _WARN["holiday_day"] = None; _WARN["stale"] = False   # naya din - warnings reset
             _XO_LAST["t"] = None                                   # naya din - crossover cooldown reset
             last_excel_time = history[-1].get("excel_updated") if history else None
+            _rs = resample_hist(history)                      # restart/handover par wahi purana chart dobara na jaye
+            _CHART_STATE["sent"] = (_rs[-1].get("_slot") or _snap_time(_rs[-1])) if _rs else None
             log.info(f"[MAIN] Session: {today} | History loaded: {len(history)} snapshots")
 
         # Read Excel
