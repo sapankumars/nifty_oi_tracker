@@ -4,7 +4,7 @@
 |      NIFTY OPTIONS OI TRACKER  -  Excel + Telegram              |
 |  * Reads data from NIFTY_OPTION_CHAIN Excel file (auto-updated) |
 |  * 3-panel chart: Total OI | COI | PCR + MaxPain + Underlying   |
-|  * Data har 3 min padhta hai, chart/alert 9-min points par      |
+|  * Data har 3 min padhta hai, chart/alert 6-min points par      |
 +==================================================================+
 
 SETUP:
@@ -56,8 +56,8 @@ POLL_INTERVAL = 180           # 3 minutes (same as Excel refresh)
 OUTPUT_FILE   = r"C:\Users\faird\Desktop\mbot\nifty_oi_tracker.jpg"
 SHEET_NAME    = "NIFTY DATA"
 
-# PATCH_9MIN: data 3 min par aata/save hota hai, lekin chart + bias + crossover 9-min points par chalte hain
-RESAMPLE_MIN  = 9             # 3 = har snapshot (purana) | 9 = 9-min points | 15 = 15-min
+# PATCH_6MIN: data 3 min par aata/save hota hai, lekin chart + bias + crossover 6-min points par chalte hain (fixed time-grid)
+RESAMPLE_MIN  = 6             # 3 = har snapshot (purana) | 6 = 6-min points (09:15, 09:21, 09:27 ...) | 9 / 15 bhi chalega
 
 # -- THEME - WHITE ----------------------------------------------------------
 DARK_BG  = '#ffffff'
@@ -239,27 +239,30 @@ def _snap_time(s):
     return s.get("excel_updated") or s["timestamp"]
 
 def resample_hist(hist, step=None):
-    """PATCH_9MIN: har `step`-minute ke bucket (09:15 se gine hue) ka AAKHRI snapshot rakho.
-    Buckets fixed hain, isliye purane points repaint nahi hote; sirf aakhri (chal raha) point naye data se update hota hai."""
+    """PATCH_6MIN: FIXED time-grid - 09:15, 09:21, 09:27 ... (step minute). Har slot ka PEHLA snapshot jo slot ke
+    [-1.5 min, +step-1.5 min) window me aaye wahi us slot ka point banta hai (jaise hi aaya, final - repaint/delay nahi).
+    Label = slot ka time (isliye chart ke timestamp hamesha saaf grid par: 09:15, 09:21 ...), aur alert usi point par aata hai."""
     step = step or RESAMPLE_MIN
     if step <= 3 or not hist:
         return list(hist)
+    tol = 1.5
     out = {}
     for s in hist:
         t    = _snap_time(s)
         base = t.replace(hour=9, minute=15, second=0, microsecond=0)
-        mins = max((t - base).total_seconds(), 0) / 60.0
-        out[(t.date(), int(mins // step))] = s      # same bucket me baad wala snapshot purane ko replace karta hai
+        mins = (t - base).total_seconds() / 60.0
+        if mins < -tol:
+            continue                                   # pre-open data
+        k   = int((mins + tol) // step)
+        key = (t.date(), k)
+        if key in out:
+            continue                                   # slot ka pehla snapshot rakha; baad wale ignore
+        c = dict(s)
+        c["_slot"] = base + datetime.timedelta(minutes=k * step)
+        out[key] = c
     return list(out.values())
 
-def _bucket_done(s) -> bool:
-    """True agar snapshot apne 9-min bucket ke aakhri hisse me hai (bucket lagbhag poora). Alert tabhi jab bucket poora ho."""
-    if RESAMPLE_MIN <= 3:
-        return True
-    t    = _snap_time(s)
-    base = t.replace(hour=9, minute=15, second=0, microsecond=0)
-    off  = (max((t - base).total_seconds(), 0) / 60.0) % RESAMPLE_MIN
-    return off >= RESAMPLE_MIN - 4
+_CHART_STATE = {"slot": None, "sent": None}    # chart sirf tab bhejna jab naya slot-point bana ho
 
 # -- TELEGRAM ---------------------------------------------------------------
 # ===== PATCH_BIAS_V13 : PCR + OI-flow + price + MaxPain BIAS engine =====
@@ -279,14 +282,14 @@ def fmt_oi(v, dec=2, trim=False):
     return ("-" if q < 0 and float(txt or 0) != 0 else "") + txt + unit
 
 BIAS_CFG = {
-    "look_min"    : 9.0,    # OI flow window (minute) = chart ka 1 point. RESAMPLE_MIN ke barabar rakho   PATCH_BIAS_WINDOW
+    "look_min"    : 6.0,    # OI flow window (minute) = chart ka 1 point. RESAMPLE_MIN ke barabar rakho   PATCH_BIAS_WINDOW
     "max_gap_min" : 30.0,   # isse bada gap (script band tha) to flow skip
     "w"           : {"flow": 0.25, "pcr_tr": 0.20, "pcr_rel": 0.10, "price": 0.15, "mp": 0.10, "xover": 0.20},
     "ema"         : 0.5,    # smoothing (chhota = zyada smooth)
     "on"          : 0.25,   # |score| isse upar => BULLISH / BEARISH
     "off"         : 0.10,   # |score| isse neeche => wapas NEUTRAL (hysteresis)
     "strong"      : 0.60,   # |score| isse upar => STRONG
-    "min_hist"    : 6,      # itne points ke baad hi z-score (9-min points => ~54 min)
+    "min_hist"    : 6,      # itne points ke baad hi z-score (6-min points => ~54 min)
     "flat_oi_pct" : 0.2,    # OI change avg OI ka itna % se kam => Flat
     "flat_px"     : 5.0,    # price move itne points se kam => sideways
     "xo_eps"      : 0.08,   # PCR-UND farq (z-score/2) isse kam => "flat", jhootha crossover nahi
@@ -296,10 +299,10 @@ BIAS_CFG = {
 XO_CFG = {
     "pcr_unit"     : 0.10,   # PCR me itna badlav = 1 unit
     "und_unit_pct" : 0.25,   # Nifty me itna % badlav = 1 unit
-    "smooth"       : 2,      # 2 point moving avg (9-min points par ~18 min)
+    "smooth"       : 1,      # 1 = smoothing nahi (koi lag/delay nahi). Noise zyada lage to 2 karo
     "eps"          : 0.15,   # lines ke beech itna gap ho tabhi side maani jayegi
-    "confirm"      : 2,      # itne lagataar point nayi side par ho tabhi crossover (2 x 9 min)
-    "cooldown_min" : 30,     # do alerts ke beech kam se kam itna gap
+    "confirm"      : 1,      # 1 = nayi side par pehle hi point par crossover (koi delay nahi). Jhootha zyada lage to 2 karo
+    "cooldown_min" : 0,      # 0 = koi cooldown nahi
 }
 _XO_LAST = {"t": None}
 
@@ -358,7 +361,7 @@ def _flow_tags(dce, dpe, dpx, oi_avg):
     return ce, pe
 
 def compute_bias(hist, mp=None):
-    """hist = sirf aaj ke (9-min resampled) snapshots. Return: ema(list), labels, bars[(i,dCE,dPE)], last{}"""
+    """hist = sirf aaj ke (6-min resampled) snapshots. Return: ema(list), labels, bars[(i,dCE,dPE)], last{}"""
     c = BIAS_CFG
     n = len(hist)
     out = {"ema": [], "raw": [], "labels": [], "bars": [], "last": {}}
@@ -449,7 +452,7 @@ def compute_bias(hist, mp=None):
 
     ev, cur = xo_events(zp_, zu_)
     xo_tag = "n/a" if cur == 0 else ("PCR > UND (Bull)" if cur > 0 else "PCR < UND (Bear)")
-    if ev and ev[-1][0] == n - 1 and _bucket_done(hist[-1]):    # crossover isi point par confirm hua aur bucket poora hai
+    if ev and ev[-1][0] == n - 1:    # crossover isi point par confirm hua aur bucket poora hai
         t_now = _snap_time(hist[-1])
         ok_cd = _XO_LAST["t"] is None or (t_now - _XO_LAST["t"]).total_seconds() / 60 >= XO_CFG["cooldown_min"]
         if ok_cd:
@@ -614,7 +617,7 @@ def _endtext(ax, lines, y0=0.60, gap=0.13):
 
 # -- CHART (v3: mBOT style) ---------------------------------------------------
 # PATCH_ABC_V7 : (A) zero line DIFF axis pe  (B) MaxPain din bhar ka history  (C) pichhle din ka tail + vertical line
-PREV_DAY_TOTAL_POINTS = 60   # subah chart mein kul itne (9-min) points: pichhla din + aaj; aaj ke points badhne par tail ghat'ta jata hai
+PREV_DAY_TOTAL_POINTS = 70   # subah chart mein kul itne (6-min) points: pichhla din + aaj; aaj ke points badhne par tail ghat'ta jata hai
 
 def _maxpain_fast(ce_oi: dict, pe_oi: dict):
     """compute_maxpain jaisa hi result, bas tez (numpy)."""
@@ -629,7 +632,7 @@ def _maxpain_fast(ce_oi: dict, pe_oi: dict):
     return int(S[int(np.argmin(loss))])
 
 def _prev_day_tail(history: list, want: int) -> list:
-    """Pichhle trading din ki saved history ke aakhri `want` (9-min resampled) points.
+    """Pichhle trading din ki saved history ke aakhri `want` (6-min resampled) points.
     Sirf wahi jinka expiry aaj jaisa ho (alag expiry ka OI mix nahi karte)."""
     if want <= 0 or not history:
         return []
@@ -662,7 +665,7 @@ BIAS_BAR_SCALE = 1.0   # background bars ki oonchai ka multiplier (chhote lagein
 
 def render_chart(history: list, expiry_label: str, outfile: str) -> tuple:
     history = [s for s in history if _is_fresh(s)]   # PATCH_STALE_V9: purana-date data chart se hatao
-    history = resample_hist(history)                 # PATCH_9MIN: aaj ka data 9-min points me
+    history = resample_hist(history)                 # PATCH_9MIN: aaj ka data 6-min points me
     if len(history) < 1:
         log.info("[CHART] No data - skipping.")
         return None, None
@@ -678,7 +681,7 @@ def render_chart(history: list, expiry_label: str, outfile: str) -> tuple:
 
     n      = len(history)
     x      = list(range(n))
-    labels = [_snap_time(s).strftime("%H:%M") for s in history]
+    labels = [(s.get("_slot") or _snap_time(s)).strftime("%H:%M") for s in history]
 
     ce_oi = [s["total_ce_oi"] for s in history]
     pe_oi = [s["total_pe_oi"] for s in history]
@@ -697,6 +700,7 @@ def render_chart(history: list, expiry_label: str, outfile: str) -> tuple:
     # PATCH_ABC_V7 (B): har point ka apna MaxPain (din bhar badalta hua step line)
     mp     = [_maxpain_fast(s["ce_oi_by_strike"], s["pe_oi_by_strike"]) for s in history]
     mp_val = mp[-1]
+    _CHART_STATE["slot"] = history[-1].get("_slot") or _snap_time(history[-1])
     _bias = _safe_bias(history[ntail:], mp[ntail:])   # PATCH_BIAS_V13 (sirf aaj ke points)
     LAST_BIAS.clear(); LAST_BIAS.update(_bias["last"])
 
@@ -928,15 +932,17 @@ def main():
         last_excel_time = excel_t
 
         history.append(snap)
-        save_history(today, history)       # poora 3-min data save hota hai; 9-min resample sirf chart/alert ke liye
+        save_history(today, history)       # poora 3-min data save hota hai; 6-min resample sirf chart/alert ke liye
         expiry_label = snap.get("expiry", "N/A")
 
         # [FIX H3] ek kharab chart/caption poore tracker ko crash na kare; 3 baar lagataar fail ho to Telegram alert
         try:
             pcr_val, mp_val = render_chart(history, expiry_label, OUTPUT_FILE)
-            if pcr_val is not None:
+            # chart + alert sirf tab jab naya 6-min slot-point bana (09:15, 09:21 ...): timestamp aur alert hamesha match
+            if pcr_val is not None and _CHART_STATE["slot"] != _CHART_STATE["sent"]:
                 caption = build_alert_caption(snap, pcr_val, mp_val)   # None => sirf image, crossover par caption
-                send_telegram_photo(OUTPUT_FILE, caption)
+                if send_telegram_photo(OUTPUT_FILE, caption):
+                    _CHART_STATE["sent"] = _CHART_STATE["slot"]
             _WARN["render_fail"] = 0
         except Exception as e:
             import traceback
