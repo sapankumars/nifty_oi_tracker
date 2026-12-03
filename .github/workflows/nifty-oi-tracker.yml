@@ -10,6 +10,9 @@ on:
       session:
         description: "1 = open se 12:30 | 2 = 12:32 se close | auto = abhi ke IST time se khud tay"
         default: "auto"
+      until:
+        description: "optional: IST HH:MM tak chalao. Khali = session 1 ke liye 12:30, session 2 ke liye 15:42"
+        default: ""
 
 # Ek hi session ke do run parallel nahi (cron-job.org primary + backup dono trigger karein to doosra wait karega,
 # aur pehle ke baad "deadline already passed" dikha kar turant band ho jayega)
@@ -84,11 +87,11 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          if [ "$SESSION" = "1" ]; then
-            python run_actions.py --until 12:30
-          else
-            python run_actions.py --until 15:42
+          U="${{ github.event.inputs.until }}"
+          if [ -z "$U" ]; then
+            if [ "$SESSION" = "1" ]; then U=12:30; else U=15:42; fi
           fi
+          python run_actions.py --until "$U"
 
       # tracker_ran.flag sirf asli run (backup/late/holiday nahi) banata hai - sirf tab cache save
       - name: Prune old chart history (last 6 din rakho)
